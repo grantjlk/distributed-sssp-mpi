@@ -2,7 +2,7 @@
 """Turns experiments/results/*.csv (from bench.sh) into PNGs in experiments/figures/.
 
   speedup.png        delta-stepping speedup over sequential Dijkstra vs ranks
-  delta_sweep.png    runtime vs delta at 1 and 6 ranks
+  delta_sweep.png    runtime, light phases and relaxations vs delta (1 and 6 ranks)
   communication.png  bytes sent between ranks vs ranks
 """
 import csv
@@ -11,6 +11,7 @@ from collections import defaultdict
 from statistics import median
 
 import matplotlib
+import matplotlib.ticker
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
@@ -92,13 +93,16 @@ def plot_speedup():
                 markeredgecolor="white", label=f"{label} (delta = {deltas.pop()})")
         label_end(ax, ranks[-1], meds[-1], f"{meds[-1]:.2f}x", color)
     ax.axhline(1.0, color=MUTED, linestyle="--", linewidth=1)
-    ax.annotate("sequential Dijkstra", (6, 1.0), xytext=(0, -12), textcoords="offset points",
-                ha="right", color=MUTED, fontsize=9)
+    ax.annotate("sequential Dijkstra = 1x", (ranks[0], 1.0), xytext=(0, -12),
+                textcoords="offset points", color=MUTED, fontsize=9)
     ax.set_xticks(ranks)
     style(ax, "Delta-stepping speedup over sequential Dijkstra",
-          "MPI ranks (one per core)", "speedup (median times, band = per-source range)")
+          "MPI ranks (one per core)", "speedup (x)")
+    ax.text(0.0, 1.0, "line = ratio of median times; band = min-max of per-source speedup",
+            transform=ax.transAxes, va="bottom", color=MUTED, fontsize=8)
+    ax.set_title(ax.get_title(loc="left"), loc="left", color=INK, fontsize=12, pad=16)
     ax.set_ylim(bottom=0)
-    ax.legend(frameon=False, loc="upper left")
+    ax.legend(frameon=False, loc="lower right")
     save(fig, "speedup.png")
 
 
@@ -106,8 +110,10 @@ def plot_delta_sweep():
     panels = [n for n in ("rmat20", "grid") if load("sweep_" + n)]
     if not panels:
         return
-    fig, axes = plt.subplots(1, len(panels), figsize=(5 * len(panels), 4), squeeze=False)
-    for ax, name in zip(axes[0], panels):
+    fig, axes = plt.subplots(3, len(panels), figsize=(5 * len(panels), 9.5), squeeze=False,
+                             sharex="col")
+    for col, name in enumerate(panels):
+        ax, ax_ph, ax_rx = axes[:, col]
         rows = load("sweep_" + name)
         label, color = GRAPHS[name]
         for p, ls in ((1, ":"), (6, "-")):
@@ -118,18 +124,38 @@ def plot_delta_sweep():
                  for d in deltas]
             ax.plot(deltas, t, ls, marker="o", color=color, linewidth=2, markersize=6,
                     markeredgecolor="white", label=f"{p} rank{'s' if p > 1 else ''}")
+            rx = [median(int(r["relaxations"]) for r in delta_rows(rows, ranks=p, delta=d)) / 1e6
+                  for d in deltas]
+            ax_rx.plot(deltas, rx, ls, marker="o", color=color, linewidth=2, markersize=6,
+                       markeredgecolor="white", label=f"{p} rank{'s' if p > 1 else ''}")
+            if p == 6:  # phase count barely depends on the rank count; show one line
+                ph = [median(int(r["phases"]) for r in delta_rows(rows, ranks=p, delta=d))
+                      for d in deltas]
+                ax_ph.plot(deltas, ph, "-o", color=color, linewidth=2, markersize=6,
+                           markeredgecolor="white")
+                for x, y in ((deltas[0], ph[0]), (deltas[-1], ph[-1])):
+                    ax_ph.annotate(f"{y:,.0f}", (x, y), xytext=(0, 7), textcoords="offset points",
+                                   ha="center", color=INK, fontsize=9)
         seq = median(seq_times(rows).values())
         ax.axhline(seq, color=MUTED, linestyle="--", linewidth=1)
-        ax.annotate("sequential", (deltas[0], seq), xytext=(0, 4),
+        ax.annotate("sequential Dijkstra", (deltas[0], seq), xytext=(0, 4),
                     textcoords="offset points", color=MUTED, fontsize=9)
-        ax.set_xscale("log")
-        ax.set_xticks(deltas)
-        ax.set_xticklabels([str(d) for d in deltas])
-        ax.minorticks_off()
-        style(ax, label, "delta (bucket width, log scale)", "seconds (median)")
-        ax.set_ylim(bottom=0)
-        ax.legend(frameon=False)
-    fig.suptitle("Small delta = more rounds; large delta = more wasted relaxations",
+        n_edges = median(int(r["relaxations"]) for r in delta_rows(rows, delta=deltas[0])) / 1e6
+        style(ax, f"{label} - runtime", "", "seconds (median)")
+        ax.set_ylim(0, max(ax.get_ylim()[1], seq * 1.15))
+        ax.legend(frameon=False, loc="lower left" if name == "grid" else "upper left")
+        style(ax_ph, "", "", "light phases (median)")
+        ax_ph.set_ylim(0, ax_ph.get_ylim()[1] * 1.12)
+        ax_ph.yaxis.set_major_formatter(matplotlib.ticker.StrMethodFormatter("{x:,.0f}"))
+        style(ax_rx, "", "delta (bucket width, log scale)", "relaxations (millions)")
+        ax_rx.set_ylim(bottom=0, top=max(ax_rx.get_ylim()[1], n_edges * 1.3))
+        ax_rx.legend(frameon=False, loc="upper left")
+        for a in (ax, ax_ph, ax_rx):
+            a.set_xscale("log")
+            a.set_xticks(deltas)
+            a.set_xticklabels([str(d) for d in deltas])
+            a.minorticks_off()
+    fig.suptitle("Small delta = more phases (synchronisations); large delta = more wasted relaxations",
                  color=INK, fontsize=11, x=0.01, ha="left")
     save(fig, "delta_sweep.png")
 
@@ -147,10 +173,12 @@ def plot_communication():
                 markeredgecolor="white", label=label)
         label_end(ax, ranks[-1], mb[-1], f"{mb[-1]:.1f} MB", color)
         ax.set_xticks(ranks)
-    style(ax, "Data sent between ranks per run",
-          "MPI ranks", "MB sent (median)")
-    ax.set_ylim(bottom=0)
-    ax.legend(frameon=False, loc="upper left")
+    style(ax, "Data sent between ranks per run (1 rank sends nothing)",
+          "MPI ranks", "MB sent (median, log scale)")
+    ax.set_yscale("log")
+    ax.yaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.yaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+    ax.legend(frameon=False, loc="center left", bbox_to_anchor=(0.0, 0.55))
     save(fig, "communication.png")
 
 
